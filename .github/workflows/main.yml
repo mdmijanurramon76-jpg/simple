@@ -1,0 +1,170 @@
+name: RDP 2026 — Quick Start
+
+on:
+  workflow_dispatch:
+    inputs:
+      ts_authkey:
+        description: "Tailscale Auth Key"
+        required: true
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  RDP_USER: "Automation King Taz"
+  RDP_PASS: "1234@AutomationKingTaz"
+
+jobs:
+  rdp-session:
+    name: "Windows RDP — Quick Start"
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+
+      # ══════════════════════════════════════════════════
+      # STEP 1 — Runner Info
+      # ══════════════════════════════════════════════════
+      - name: "① Runner Info"
+        shell: pwsh
+        run: |
+          whoami
+          systeminfo | findstr /B /C:"OS Name"
+
+      # ══════════════════════════════════════════════════
+      # STEP 2 — Install & Connect Tailscale VPN
+      # ══════════════════════════════════════════════════
+      - name: "② Install & Connect Tailscale"
+        shell: pwsh
+        run: |
+          $tailscaleExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tailscaleExe)) {
+            Write-Host "Downloading Tailscale installer..."
+            Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" `
+              -OutFile tailscale.msi
+            Start-Process msiexec.exe -ArgumentList "/i tailscale.msi /quiet /norestart" -Wait
+            Write-Host "Tailscale installed."
+          }
+
+          Start-Service Tailscale
+          Start-Sleep -Seconds 10
+
+          & $tailscaleExe up --authkey "${{ inputs.ts_authkey }}" --hostname "rdp-quick"
+
+          # Wait for Tailscale IP (max 30 seconds)
+          $tsIP = $null
+          for ($i = 0; $i -lt 10; $i++) {
+            $tsIP = & $tailscaleExe ip -4 | Select-Object -First 1
+            if ($tsIP) { break }
+            Start-Sleep -Seconds 3
+          }
+
+          if (-not $tsIP) { throw "ERROR: Tailscale IP could not be obtained." }
+
+          Write-Host "Tailscale IP: $tsIP"
+          echo "TS_IP=$tsIP" >> $env:GITHUB_ENV
+
+      # ══════════════════════════════════════════════════
+      # STEP 3 — Enable RDP & Create User Profile
+      # ══════════════════════════════════════════════════
+      - name: "③ Enable RDP & Create User Profile"
+        shell: pwsh
+        run: |
+          $securePass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+
+          # Create local user if not exists
+          if (-not (Get-LocalUser $env:RDP_USER -ErrorAction SilentlyContinue)) {
+            New-LocalUser $env:RDP_USER -Password $securePass
+            Add-LocalGroupMember -Group "Administrators"       -Member $env:RDP_USER
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER
+            Write-Host "User '$env:RDP_USER' created and added to groups."
+          } else {
+            Write-Host "User '$env:RDP_USER' already exists."
+          }
+
+          # Enable RDP via Registry & Firewall
+          Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Write-Host "RDP enabled."
+
+          # Create user profile via userenv.dll
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public class ProfileHelper {
+              [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern int CreateProfile(
+                  string pszUserSid,
+                  string pszUserName,
+                  StringBuilder pszProfilePath,
+                  uint cchProfilePath);
+          }
+          "@
+
+          $localUser   = Get-LocalUser $env:RDP_USER
+          $userSid     = $localUser.SID.Value
+          $pathBuilder = New-Object System.Text.StringBuilder 260
+          [ProfileHelper]::CreateProfile($userSid, $env:RDP_USER, $pathBuilder, 260) | Out-Null
+          $profilePath = $pathBuilder.ToString()
+
+          # Resolve Desktop path
+          if ($profilePath -and (Test-Path $profilePath)) {
+            $desktopPath = "$profilePath\Desktop"
+          } else {
+            $desktopPath = "C:\Users\$($env:RDP_USER)\Desktop"
+          }
+
+          New-Item -ItemType Directory -Path $desktopPath -Force | Out-Null
+          icacls $desktopPath /grant "${env:RDP_USER}:(OI)(CI)F" /T /Q
+
+          Write-Host "Desktop path: $desktopPath"
+          echo "USER_DESKTOP=$desktopPath" >> $env:GITHUB_ENV
+
+      # ══════════════════════════════════════════════════
+      # STEP 4 — Install Python Packages
+      # ══════════════════════════════════════════════════
+      - name: "④ Install Python Packages"
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip --quiet
+          pip install --quiet `
+            customtkinter `
+            uiautomator2 `
+            opencv-python `
+            playwright
+          playwright install
+          Write-Host "All Python packages installed successfully."
+
+      # ══════════════════════════════════════════════════
+      # STEP 5 — Show RDP Connection Info
+      # ══════════════════════════════════════════════════
+      - name: "⑤ RDP Connection Info"
+        shell: pwsh
+        run: |
+          Write-Host "=========================================="
+          Write-Host "   RDP IS READY — Connect via Tailscale"
+          Write-Host "=========================================="
+          Write-Host "  IP       : $env:TS_IP"
+          Write-Host "  User     : $env:RDP_USER"
+          Write-Host "  Password : $env:RDP_PASS"
+          Write-Host "=========================================="
+
+      # ══════════════════════════════════════════════════
+      # STEP 6 — Keep VM Alive (6 Hours)
+      # ══════════════════════════════════════════════════
+      - name: "⑥ Keep Alive — 6 Hours"
+        shell: pwsh
+        run: |
+          Write-Host "VM staying alive for 6 hours..."
+          Start-Sleep -Seconds 21600
+
+      # ══════════════════════════════════════════════════
+      # STEP 7 — Done
+      # ══════════════════════════════════════════════════
+      - name: "⑦ Done"
+        shell: pwsh
+        run: Write-Host "Workflow completed."
